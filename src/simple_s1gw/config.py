@@ -7,6 +7,7 @@ import stat
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 class ConfigError(Exception):
@@ -29,29 +30,33 @@ class Config:
     aliases: dict[str, str]
     fallback: list[str]
     default_timeout_s: float = 5.0
+    deadline_s: float = 2.0
     log_path: str | None = None
     log_text: bool = False
 
-    def resolve(self, hint: str | None) -> str | None:
-        """Map a judge name, alias or model id to a judge name."""
-        if not hint:
-            return None
+    def plan(self, payload: dict) -> tuple[list[str], bool]:
+        """Return (judges to try, explicit).
+
+        An explicit judge (a judge name, or a judge's model id) is the only one
+        tried. An alias, or no hint, uses the fallback order. Raises KeyError
+        for a name that matches nothing, and TypeError for a non-string hint.
+        """
+        hint = payload.get("judge")
+        if hint is None:
+            hint = payload.get("model")
+        if hint is None:
+            return list(self.fallback), False
+        if not isinstance(hint, str):
+            raise TypeError("judge and model must be strings")
         if hint in self.judges:
-            return hint
-        if hint in self.aliases:
-            target = self.aliases[hint]
-            return target if target in self.judges else None
+            return [hint], True
         for judge in self.judges.values():
             if judge.model and judge.model == hint:
-                return judge.name
-        return None
-
-    def order(self, hint: str | None) -> list[str]:
-        """Judge names to try, first choice first, then the fallback order."""
-        first = self.resolve(hint)
-        order = [first] if first else []
-        order += [name for name in self.fallback if name not in order]
-        return order
+                return [judge.name], True
+        if hint in self.aliases:
+            first = self.aliases[hint]
+            return [first] + [n for n in self.fallback if n != first], False
+        raise KeyError(hint)
 
 
 def check_env_permissions(path: Path) -> None:
@@ -94,23 +99,33 @@ def load_config(path: str | os.PathLike, env: dict[str, str] | None = None) -> C
         raise ConfigError(f"invalid TOML in {p}: {error}") from error
     env = env or {}
     default_timeout = float(data.get("default_timeout_s", 5.0))
+    deadline = float(data.get("deadline_s", 2.0))
+    if default_timeout <= 0 or deadline <= 0:
+        raise ConfigError("default_timeout_s and deadline_s must be positive")
     judges: dict[str, Judge] = {}
     for name, spec in (data.get("judges") or {}).items():
         if not isinstance(spec, dict) or not spec.get("url"):
             raise ConfigError(f"judge {name!r} needs a url")
+        if urlsplit(str(spec["url"])).scheme.lower() not in ("http", "https"):
+            raise ConfigError(f"judge {name!r} url must be http or https")
+        timeout = float(spec.get("timeout_s", default_timeout))
+        if timeout <= 0:
+            raise ConfigError(f"judge {name!r} timeout_s must be positive")
         key_env = spec.get("api_key_env")
         judges[name] = Judge(
             name=name,
             url=spec["url"],
             model=spec.get("model"),
-            timeout_s=float(spec.get("timeout_s", default_timeout)),
+            timeout_s=timeout,
             api_key_env=key_env,
             api_key=(env.get(key_env) or os.environ.get(key_env)) if key_env else None,
         )
     if not judges:
         raise ConfigError("config defines no judges")
     aliases = dict(data.get("aliases") or {})
-    fallback = list(data.get("fallback") or judges)
+    fallback = list(data["fallback"]) if "fallback" in data else list(judges)
+    if not fallback:
+        raise ConfigError("fallback must list at least one judge")
     for name in fallback + list(aliases.values()):
         if name not in judges:
             raise ConfigError(f"unknown judge {name!r} in aliases or fallback")
@@ -120,6 +135,7 @@ def load_config(path: str | os.PathLike, env: dict[str, str] | None = None) -> C
         aliases=aliases,
         fallback=fallback,
         default_timeout_s=default_timeout,
+        deadline_s=deadline,
         log_path=log.get("path"),
         log_text=bool(log.get("include_text", False)),
     )

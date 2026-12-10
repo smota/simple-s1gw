@@ -9,9 +9,9 @@ from simple_s1gw.config import Config, Judge
 from simple_s1gw.gateway import build_server
 
 # Response shapes recorded from System One judges (noul and choice answers).
-NOUL_REPLY = {"model": "d3-flash", "answers": {"tier": {"type": "noul", "noul": 0.0004}}}
+NOUL_REPLY = {"model": "local-decider", "answers": {"tier": {"type": "noul", "noul": 0.0004}}}
 CHOICE_REPLY = {
-    "model": "decider-b",
+    "model": "remote-decider",
     "answers": {"kind": {"type": "choice", "choice": "docs", "confidence": 0.986, "probabilities": {"docs": 0.986}}},
 }
 
@@ -19,8 +19,9 @@ CHOICE_REPLY = {
 class FakeUpstream:
     """Local System One judge with scriptable behavior."""
 
-    def __init__(self, reply=NOUL_REPLY, status=200, delay=0.0):
+    def __init__(self, reply=NOUL_REPLY, status=200, delay=0.0, headers=None, raw=None):
         self.reply, self.status, self.delay = reply, status, delay
+        self.headers, self.raw = headers or {}, raw
         self.calls = []
         outer = self
 
@@ -32,10 +33,15 @@ class FakeUpstream:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.calls.append({"body": body, "auth": self.headers.get("Authorization")})
                 time.sleep(outer.delay)
+                if outer.raw is not None:
+                    self.wfile.write(outer.raw)
+                    return
                 data = json.dumps(outer.reply).encode()
                 try:
                     self.send_response(outer.status)
                     self.send_header("Content-Type", "application/json")
+                    for k, v in outer.headers.items():
+                        self.send_header(k, v)
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)

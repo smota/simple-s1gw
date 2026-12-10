@@ -1,6 +1,8 @@
 # simple-s1gw example config. Keys never go here: name the env var, put the value in the env file.
 
 default_timeout_s = 5.0
+# Total time for one request, across all fallback attempts.
+deadline_s = 2.0
 # Judge names tried in this order when the requested judge fails (or none is requested).
 fallback = ["local", "remote"]
 
