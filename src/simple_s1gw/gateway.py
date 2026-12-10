@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
 import socket
 import threading
 import time
@@ -16,7 +18,16 @@ from . import __version__
 from .config import Config
 
 MAX_BODY = 4 * 1024 * 1024
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: it would carry the key to another host."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 class Stats:
@@ -60,9 +71,11 @@ class Stats:
 
 
 class DecisionLog:
-    def __init__(self, path: str | None) -> None:
+    def __init__(self, path: str | None, private: bool = False) -> None:
         self.path = path
         self._lock = threading.Lock()
+        if path and private and os.name != "nt":
+            os.close(os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600))
 
     def write(self, record: dict) -> None:
         if not self.path:
@@ -72,7 +85,7 @@ class DecisionLog:
             handle.write(line + "\n")
 
 
-def call_judge(judge, payload: dict) -> tuple[int | None, bytes, str | None]:
+def call_judge(judge, payload: dict, timeout: float | None = None) -> tuple[int | None, bytes, str | None]:
     """Return (status, body, error). error is set on any failure."""
     body = dict(payload)
     body.pop("judge", None)
@@ -83,7 +96,7 @@ def call_judge(judge, payload: dict) -> tuple[int | None, bytes, str | None]:
         headers["Authorization"] = f"Bearer {judge.api_key}"
     request = urllib.request.Request(judge.url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
     try:
-        with _OPENER.open(request, timeout=judge.timeout_s) as response:
+        with _OPENER.open(request, timeout=timeout or judge.timeout_s) as response:
             data = response.read()
             return response.status, data, None
     except urllib.error.HTTPError as error:
@@ -91,6 +104,8 @@ def call_judge(judge, payload: dict) -> tuple[int | None, bytes, str | None]:
         return error.code, b"", f"HTTP {error.code}"
     except (TimeoutError, socket.timeout):
         return None, b"", "timeout"
+    except http.client.HTTPException as error:
+        return None, b"", f"protocol: {type(error).__name__}"
     except (urllib.error.URLError, OSError) as error:
         reason = getattr(error, "reason", error)
         if isinstance(reason, (TimeoutError, socket.timeout)):
@@ -98,8 +113,13 @@ def call_judge(judge, payload: dict) -> tuple[int | None, bytes, str | None]:
         return None, b"", f"connection: {type(reason).__name__}"
 
 
+def _short(value):
+    return value[:128] if isinstance(value, str) else value
+
+
 def make_handler(config: Config, stats: Stats, log: DecisionLog):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 10
         server_version = f"simple-s1gw/{__version__}"
 
         def log_message(self, *args):  # no access log: keeps request data out of stderr
@@ -125,6 +145,12 @@ def make_handler(config: Config, stats: Stats, log: DecisionLog):
                 self._json(404, {"error": {"code": "not_found", "message": "unknown path"}})
 
         def do_POST(self):
+            try:
+                self._post()
+            except Exception as error:  # last resort: report the type only
+                self._json(500, {"error": {"code": "internal_error", "message": type(error).__name__}})
+
+        def _post(self) -> None:
             if self.path.split("?", 1)[0] != "/v1/systemone":
                 self._json(404, {"error": {"code": "not_found", "message": "unknown path"}})
                 return
@@ -132,37 +158,51 @@ def make_handler(config: Config, stats: Stats, log: DecisionLog):
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if length <= 0 or length > MAX_BODY:
-                self._json(400, {"error": {"code": "bad_request", "message": "missing or oversized body"}})
+            if length > MAX_BODY:
+                self.close_connection = True
+                self._json(413, {"error": {"code": "too_large", "message": "body too large"}})
+                return
+            if length <= 0:
+                self._json(400, {"error": {"code": "bad_request", "message": "missing body"}})
                 return
             raw = self.rfile.read(length)
             try:
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise ValueError
-            except ValueError:
+            except (ValueError, RecursionError):
                 self._json(400, {"error": {"code": "bad_request", "message": "body must be a JSON object"}})
                 return
-            self._route(payload)
+            try:
+                order, _explicit = config.plan(payload)
+            except TypeError:
+                self._json(400, {"error": {"code": "bad_request", "message": "judge and model must be strings"}})
+                return
+            except KeyError:
+                self._json(400, {"error": {"code": "unknown_judge", "message": "no such judge or alias"}})
+                return
+            self._route(payload, order)
 
-        def _route(self, payload: dict) -> None:
+        def _route(self, payload: dict, order: list[str]) -> None:
             started = time.perf_counter()
-            requested = payload.get("judge") or payload.get("model")
-            order = config.order(requested)
             path: list[str] = []
             used = None
             status = None
             result = None
             for name in order:
+                remaining = config.deadline_s - (time.perf_counter() - started)
+                if remaining <= 0:
+                    path.append(f"{name}:skipped (deadline)")
+                    break
                 judge = config.judges[name]
                 t0 = time.perf_counter()
-                code, data, error = call_judge(judge, payload)
+                code, data, error = call_judge(judge, payload, min(judge.timeout_s, remaining))
                 ms = (time.perf_counter() - t0) * 1000
                 ok = error is None
                 if ok:
                     try:
                         json.loads(data)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         ok, error = False, "invalid JSON"
                 stats.record(name, ok, ms)
                 path.append(f"{name}:ok" if ok else f"{name}:{error}")
@@ -177,8 +217,8 @@ def make_handler(config: Config, stats: Stats, log: DecisionLog):
             record = {
                 "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                 "id": uuid.uuid4().hex[:12],
-                "requested_model": payload.get("model"),
-                "requested_judge": payload.get("judge"),
+                "requested_model": _short(payload.get("model")),
+                "requested_judge": _short(payload.get("judge")),
                 "judge": used,
                 "path": path,
                 "upstream_status": status,
@@ -189,9 +229,12 @@ def make_handler(config: Config, stats: Stats, log: DecisionLog):
             log.write(record)
             stats.request_done(used is not None)
             if used is not None:
-                self._send(200, result)
-            elif not order:
-                self._json(503, {"error": {"code": "no_judges", "message": "no judge configured"}})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(result)))
+                self.send_header("X-S1GW-Judge", used)
+                self.end_headers()
+                self.wfile.write(result)
             else:
                 self._json(502, {"error": {"code": "all_judges_failed", "message": "no judge answered", "path": path}})
 
@@ -199,6 +242,6 @@ def make_handler(config: Config, stats: Stats, log: DecisionLog):
 
 
 def build_server(config: Config, host: str = "127.0.0.1", port: int = 8012) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer((host, port), make_handler(config, Stats(), DecisionLog(config.log_path)))
+    server = ThreadingHTTPServer((host, port), make_handler(config, Stats(), DecisionLog(config.log_path, config.log_text)))
     server.daemon_threads = True
     return server

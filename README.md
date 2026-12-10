@@ -25,10 +25,10 @@ flowchart LR
 
 The client posts to the gateway. The gateway tries judge 1 and, on failure, judge 2. It writes one log line either way.
 
-- **Routing.** The gateway reads the optional `judge` field, then `model`. Either may be a judge name, an alias (`auto`) or a judge's configured `model`. No match means the fallback order starts at the top.
-- **Forwarding.** The body goes to the upstream unchanged, except that `judge` is removed and `model` is set to the chosen judge's configured `model` (when set).
-- **Fallback.** A 5xx, 408, 429, timeout, connection error or non-JSON reply moves to the next judge in `fallback`. Other 4xx replies stop: the request is wrong, not the judge. If every judge fails, the gateway returns `502` with `{"error": {"code": "all_judges_failed", "path": [...]}}`.
-- **Timeouts.** Per judge, `timeout_s`, with `default_timeout_s` as default.
+- **Routing.** The gateway reads `judge`, then `model`. A judge name or a judge's configured `model` id is explicit: only that judge is called, with no fallback, and the reply says which judge answered (`X-S1GW-Judge` header and the log). An alias (such as `auto`) starts at its target and then follows `fallback`. No hint at all uses `fallback`. A name that matches nothing returns `400 unknown_judge`; a non-string `judge` or `model` returns `400`.
+- **Forwarding.** The body goes to the upstream unchanged, except that `judge` is removed and `model` is set to the chosen judge's configured `model` (when set). Redirects are never followed, so a key cannot move to another host; a 3xx counts as an upstream failure.
+- **Fallback (aliases and no hint only).** A 5xx, 408, 429, 3xx, timeout, connection or protocol error, or non-JSON reply moves to the next judge. Other 4xx replies stop: the request is wrong, not the judge. If every judge fails, the gateway returns `502` with `{"error": {"code": "all_judges_failed", "path": [...]}}`.
+- **Timeouts.** Each judge has `timeout_s` (default `default_timeout_s`). `deadline_s` (default 2.0) caps the whole request across attempts: each call uses the smaller of its timeout and the time left, and fallback stops when the time is spent.
 - **Log.** One JSON line per request: `ts`, `id`, `requested_model`, `requested_judge`, `judge`, `path`, `upstream_status`, `latency_ms`. No request text and no keys unless `[log] include_text = true`.
 - **Endpoints.** `POST /v1/systemone`, `GET /health`, `GET /stats` (counts and latency per judge since start).
 
