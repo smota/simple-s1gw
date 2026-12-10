@@ -1,0 +1,24 @@
+# simple-s1gw example config. Keys never go here: name the env var, put the value in the env file.
+
+default_timeout_s = 5.0
+# Judge names tried in this order when the requested judge fails (or none is requested).
+fallback = ["local", "remote"]
+
+[aliases]
+auto = "local"
+cheap = "local"
+
+[judges.local]
+url = "http://127.0.0.1:8002/v1/systemone"
+model = "local-decider"        # sent upstream as the request "model"
+timeout_s = 2.0
+
+[judges.remote]
+url = "https://judge.example.com/v1/systemone"
+model = "remote-decider"
+api_key_env = "REMOTE_API_KEY"  # looked up in the env file, then the process environment
+timeout_s = 5.0
+
+[log]
+path = "decisions.jsonl"
+include_text = false            # keep false unless you need request bodies for debugging
