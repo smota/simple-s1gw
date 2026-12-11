@@ -89,6 +89,7 @@ def call_judge(judge, payload: dict, timeout: float | None = None) -> tuple[int 
     """Return (status, body, error). error is set on any failure."""
     body = dict(payload)
     body.pop("judge", None)
+    body.pop("control", None)  # caller metadata: never forwarded upstream
     if judge.model:
         body["model"] = judge.model
     headers = {"Content-Type": "application/json"}
@@ -173,6 +174,10 @@ def make_handler(config: Config, stats: Stats, log: DecisionLog):
             except (ValueError, RecursionError):
                 self._json(400, {"error": {"code": "bad_request", "message": "body must be a JSON object"}})
                 return
+            control = payload.get("control")
+            if control is not None and not isinstance(control, dict):
+                self._json(400, {"error": {"code": "bad_request", "message": "control must be a JSON object"}})
+                return
             try:
                 order, _explicit = config.plan(payload)
             except TypeError:
@@ -213,6 +218,7 @@ def make_handler(config: Config, stats: Stats, log: DecisionLog):
                 if code is not None and 400 <= code < 500 and code not in (408, 429):
                     # The request itself is wrong; another judge will not fix it.
                     break
+            control = payload.get("control") or {}
             latency = round((time.perf_counter() - started) * 1000, 1)
             record = {
                 "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
@@ -224,9 +230,14 @@ def make_handler(config: Config, stats: Stats, log: DecisionLog):
                 "upstream_status": status,
                 "latency_ms": latency,
             }
+            if isinstance(control.get("task_id"), str) and control["task_id"]:
+                record["task_id"] = _short(control["task_id"])
             if config.log_text:
-                record["request"] = payload
-            log.write(record)
+                record["request"] = {name: value for name, value in payload.items() if name != "control"}
+            if control.get("bench") is True:
+                pass  # bench traffic belongs to a result file, not the production decision log
+            else:
+                log.write(record)
             stats.request_done(used is not None)
             if used is not None:
                 self.send_response(200)

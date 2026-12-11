@@ -203,6 +203,37 @@ def test_log_record_shape_has_no_text_or_keys(upstream, gateway):
     assert rec["judge"] == "a" and rec["upstream_status"] == 200 and isinstance(rec["latency_ms"], float)
 
 
+def test_control_is_stripped_and_task_id_is_logged(upstream, gateway):
+    a = upstream()
+    base, log = gateway([J("a", a.url)], log_text=True)
+    assert post(base, {**REQ, "model": "a", "control": {"task_id": "home-42"}})[0] == 200
+    assert "control" not in a.calls[0]["body"]
+    rec = records(log)[0]
+    assert rec["task_id"] == "home-42"
+    assert "control" not in rec["request"]
+
+
+def test_bench_control_skips_the_decision_log(upstream, gateway):
+    a = upstream()
+    base, log = gateway([J("a", a.url)])
+    assert post(base, {**REQ, "model": "a", "control": {"bench": True}})[0] == 200
+    assert not os.path.exists(log) or records(log) == []
+
+
+def test_task_id_is_absent_when_control_is_omitted(upstream, gateway):
+    a = upstream()
+    base, log = gateway([J("a", a.url)])
+    post(base, {**REQ, "model": "a"})
+    assert "task_id" not in records(log)[0]
+
+
+def test_control_must_be_an_object(upstream, gateway):
+    a = upstream()
+    base, _ = gateway([J("a", a.url)])
+    status, body = post(base, {**REQ, "model": "a", "control": "task-1"})
+    assert status == 400 and body["error"]["code"] == "bad_request"
+
+
 def test_log_truncates_requested_model(upstream, gateway):
     a = upstream()
     base, log = gateway([J("a", a.url)], aliases={"x" * 300: "a"})
