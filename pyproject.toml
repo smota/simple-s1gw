@@ -1,6 +1,6 @@
 [project]
 name = "simple-s1gw"
-version = "0.1.0"
+version = "0.1.1"
 description = "A small System One gateway: judge registry, aliases, fallback, timeouts, JSONL decision log."
 readme = "README.md"
 license = { text = "MIT" }
